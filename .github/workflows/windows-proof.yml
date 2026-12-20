@@ -18,6 +18,17 @@ jobs:
           # winver dialog in foreground: unmistakable Windows proof
           Start-Process winver.exe
           Start-Sleep -Seconds 4
+          # Move winver dialog to the right so PowerShell info stays readable
+          Add-Type @'
+          using System; using System.Runtime.InteropServices;
+          public class WinMove {
+            [DllImport("user32.dll")] public static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool r);
+          }
+          '@
+          $h = [WinMove]::FindWindow($null, 'About Windows')
+          if ($h -ne [IntPtr]::Zero) { [WinMove]::MoveWindow($h, 545, 55, 460, 430, $true) | Out-Null }
+          Start-Sleep -Seconds 2
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(3, 400)
           Start-Sleep -Seconds 2
