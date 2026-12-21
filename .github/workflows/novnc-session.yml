@@ -31,10 +31,11 @@ jobs:
       - name: Install noVNC + websockify
         shell: pwsh
         run: |
+          $env:RUNNER_TRACKING_ID = ""   # keep background processes alive after this step
           python -m pip install --quiet websockify
           Invoke-WebRequest https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.zip -OutFile novnc.zip
           Expand-Archive novnc.zip -DestinationPath . -Force
-          Start-Process python -ArgumentList "-m","websockify","--web","$PWD\noVNC-1.5.0","6080","127.0.0.1:5900" `
+          Start-Process python -ArgumentList "-m","websockify","--web","$PWD\noVNC-1.5.0","127.0.0.1:6080","127.0.0.1:5900" `
             -RedirectStandardOutput ws.out.log -RedirectStandardError ws.err.log -WindowStyle Hidden
           Start-Sleep -Seconds 3
           Test-NetConnection 127.0.0.1 -Port 6080 | Select-Object TcpTestSucceeded
@@ -42,6 +43,7 @@ jobs:
       - name: Open tunnel
         shell: pwsh
         run: |
+          $env:RUNNER_TRACKING_ID = ""   # keep background processes alive after this step
           Invoke-WebRequest https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe -OutFile cloudflared.exe
           Start-Process .\cloudflared.exe -ArgumentList "tunnel","--url","http://127.0.0.1:6080","--no-autoupdate","--protocol","http2" `
             -RedirectStandardError cf.err.log -RedirectStandardOutput cf.out.log -WindowStyle Hidden
@@ -66,6 +68,8 @@ jobs:
           Get-Content ws.err.log -ErrorAction SilentlyContinue
           "--- websockify out ---"
           Get-Content ws.out.log -ErrorAction SilentlyContinue
+          "--- processes ---"
+          Get-Process python, cloudflared, tvnserver -ErrorAction SilentlyContinue | Format-Table Id, ProcessName
           "--- listeners ---"
           netstat -ano | findstr ":6080 :5900"
           "--- local fetch ---"
