@@ -43,7 +43,7 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe -OutFile cloudflared.exe
-          Start-Process .\cloudflared.exe -ArgumentList "tunnel","--url","http://127.0.0.1:6080","--no-autoupdate" `
+          Start-Process .\cloudflared.exe -ArgumentList "tunnel","--url","http://127.0.0.1:6080","--no-autoupdate","--protocol","http2" `
             -RedirectStandardError cf.err.log -RedirectStandardOutput cf.out.log -WindowStyle Hidden
           $url = $null
           for ($i = 0; $i -lt 30 -and -not $url; $i++) {
@@ -55,9 +55,11 @@ jobs:
           "=============================================="
           "OPEN: $url/vnc.html?autoconnect=true"
           "=============================================="
-        - name: Diagnose
+
+      - name: Diagnose
         shell: pwsh
         run: |
+          Start-Sleep -Seconds 20
           "--- cloudflared (last 30) ---"
           Get-Content cf.err.log -Tail 30
           "--- websockify err ---"
