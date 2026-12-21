@@ -55,6 +55,22 @@ jobs:
           "=============================================="
           "OPEN: $url/vnc.html?autoconnect=true"
           "=============================================="
+        - name: Diagnose
+        shell: pwsh
+        run: |
+          "--- cloudflared (last 30) ---"
+          Get-Content cf.err.log -Tail 30
+          "--- websockify err ---"
+          Get-Content ws.err.log -ErrorAction SilentlyContinue
+          "--- websockify out ---"
+          Get-Content ws.out.log -ErrorAction SilentlyContinue
+          "--- listeners ---"
+          netstat -ano | findstr ":6080 :5900"
+          "--- local fetch ---"
+          try {
+            $r = Invoke-WebRequest http://127.0.0.1:6080/vnc.html -UseBasicParsing
+            "status=$($r.StatusCode) bytes=$($r.Content.Length)"
+          } catch { $_.Exception.Message }
 
       - name: Keep session alive
         shell: pwsh
