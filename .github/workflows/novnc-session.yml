@@ -5,6 +5,9 @@ on:
       minutes:
         description: Session length in minutes (max 120)
         default: "30"
+      resolution:
+        description: Desktop resolution WxH (falls back to the closest supported mode)
+        default: "1920x1080"
 jobs:
   novnc:
     runs-on: windows-latest
@@ -26,6 +29,75 @@ jobs:
           Start-Sleep -Seconds 3
           Get-Service tvnserver | Format-Table Name, Status
           if ((Get-Service tvnserver).Status -ne 'Running') { Start-Service tvnserver }
+          Test-NetConnection 127.0.0.1 -Port 5900 | Select-Object TcpTestSucceeded
+
+      - name: Set display resolution
+        shell: pwsh
+        run: |
+          Add-Type @'
+          using System; using System.Collections.Generic; using System.Runtime.InteropServices;
+          public class Disp {
+            [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Ansi)]
+            public struct DEVMODE {
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmDeviceName;
+              public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+              public int dmFields;
+              public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+              public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmFormName;
+              public short dmLogPixels;
+              public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+              public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+            }
+            [DllImport("user32.dll", CharSet=CharSet.Ansi)] static extern bool EnumDisplaySettings(string dev, int mode, ref DEVMODE dm);
+            [DllImport("user32.dll", CharSet=CharSet.Ansi)] static extern int ChangeDisplaySettings(ref DEVMODE dm, int flags);
+            static DEVMODE New() { var d = new DEVMODE(); d.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)); return d; }
+            public static List<int[]> Modes() {
+              var list = new List<int[]>(); var seen = new HashSet<string>();
+              var d = New();
+              for (int i = 0; EnumDisplaySettings(null, i, ref d); i++) {
+                if (d.dmBitsPerPel != 32) continue;
+                string k = d.dmPelsWidth + "x" + d.dmPelsHeight;
+                if (seen.Add(k)) list.Add(new int[]{d.dmPelsWidth, d.dmPelsHeight});
+              }
+              return list;
+            }
+            public static int Set(int w, int h) {
+              var d = New();
+              EnumDisplaySettings(null, -1, ref d);
+              d.dmPelsWidth = w; d.dmPelsHeight = h;
+              d.dmFields = 0x80000 | 0x100000;
+              return ChangeDisplaySettings(ref d, 1);
+            }
+          }
+          '@
+          $modes = [Disp]::Modes()
+          "Supported 32-bit modes: " + (($modes | ForEach-Object { "$($_[0])x$($_[1])" }) -join ", ")
+          $w, $h = ('${{ inputs.resolution }}' -split 'x') | ForEach-Object { [int]$_ }
+          # exact match, else the largest mode that fits inside the request, else the largest overall
+          $pick = $modes | Where-Object { $_[0] -eq $w -and $_[1] -eq $h } | Select-Object -First 1
+          if (-not $pick) { $pick = $modes | Where-Object { $_[0] -le $w -and $_[1] -le $h } | Sort-Object { $_[0] * $_[1] } -Descending | Select-Object -First 1 }
+          if (-not $pick) { $pick = $modes | Sort-Object { $_[0] * $_[1] } -Descending | Select-Object -First 1 }
+          "Requested ${w}x${h}; using $($pick[0])x$($pick[1])"
+          $rc = [Disp]::Set($pick[0], $pick[1])
+          "ChangeDisplaySettings result: $rc (0 = success)"
+          Add-Type -AssemblyName System.Windows.Forms
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          "Screen is now $($b.Width)x$($b.Height)"
+          Restart-Service tvnserver
+          Start-Sleep -Seconds 3
+
+      - name: Tune TightVNC for frame rate
+        shell: pwsh
+        run: |
+          $k = 'HKLM:\SOFTWARE\TightVNC\Server'
+          if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+          # default PollingInterval is 1000 ms: the server only looks at the screen once a second
+          Set-ItemProperty -Path $k -Name PollingInterval -Value 30 -Type DWord
+          Set-ItemProperty -Path $k -Name RemoveWallpaper -Value 1 -Type DWord
+          Get-ItemProperty $k | Select-Object PollingInterval, RemoveWallpaper, VideoRecognitionInterval | Format-List
+          Restart-Service tvnserver
+          Start-Sleep -Seconds 3
           Test-NetConnection 127.0.0.1 -Port 5900 | Select-Object TcpTestSucceeded
 
       - name: Download noVNC, websockify, cloudflared
@@ -63,7 +135,7 @@ jobs:
           }
           if (-not $url) { Get-Content cf.err.log; throw "No tunnel URL" }
           "=============================================="
-          "OPEN: $url/vnc.html?autoconnect=true"
+          "OPEN: $url/vnc.html?autoconnect=true&resize=scale&quality=6&compression=2"
           "=============================================="
 
           $min = [math]::Min([int]'${{ inputs.minutes }}', 120)
