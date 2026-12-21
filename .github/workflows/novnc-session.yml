@@ -2,14 +2,42 @@ name: noVNC session
 on:
   workflow_dispatch:
     inputs:
+      os:
+        description: Runner OS
+        type: choice
+        options: [windows, linux, macos]
+        default: windows
       minutes:
         description: Session length in minutes (max 120)
         default: "30"
       resolution:
-        description: Desktop resolution WxH (falls back to the closest supported mode)
+        description: Desktop resolution WxH (windows/linux; macOS is best-effort)
         default: "1920x1080"
+      mac_runner:
+        description: macOS runner image (only when os=macos)
+        type: choice
+        options: [macos-latest, macos-26, macos-15-intel, macos-26-intel]
+        default: macos-latest
+      open_simulator:
+        description: macOS only - boot an iOS Simulator on the desktop
+        type: boolean
+        default: false
+# Least privilege: nothing here needs to write to the repo.
+permissions:
+  contents: read
+
+# One interactive session at a time; starting a new one cancels the old one.
+concurrency:
+  group: novnc-session
+  cancel-in-progress: true
+
+# Pinned tool versions (bump deliberately; check the release page first).
+env:
+  CLOUDFLARED_VERSION: "2026.8.1"
+
 jobs:
-  novnc:
+  windows:
+    if: inputs.os == 'windows'
     runs-on: windows-latest
     timeout-minutes: 150
     steps:
@@ -25,7 +53,7 @@ jobs:
                   "SET_PASSWORD=1 VALUE_OF_PASSWORD=$($env:VNC_PASSWORD) " +
                   "SET_ALLOWLOOPBACK=1 VALUE_OF_ALLOWLOOPBACK=1 " +
                   "SET_LOOPBACKONLY=1 VALUE_OF_LOOPBACKONLY=1"
-          choco install tightvnc -y --no-progress --installarguments "'$args'"
+          choco install tightvnc -y --no-progress --version 2.8.90 --installarguments "'$args'"
           Start-Sleep -Seconds 3
           Get-Service tvnserver | Format-Table Name, Status
           if ((Get-Service tvnserver).Status -ne 'Running') { Start-Service tvnserver }
@@ -106,7 +134,7 @@ jobs:
           python -m pip install --quiet websockify
           Invoke-WebRequest https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.zip -OutFile novnc.zip
           Expand-Archive novnc.zip -DestinationPath . -Force
-          Invoke-WebRequest https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe -OutFile cloudflared.exe
+          Invoke-WebRequest "https://github.com/cloudflare/cloudflared/releases/download/$env:CLOUDFLARED_VERSION/cloudflared-windows-amd64.exe" -OutFile cloudflared.exe
 
       # Background processes are killed when the step that started them ends,
       # so start them AND keep the session alive in this same step.
@@ -147,3 +175,162 @@ jobs:
               "$i min left; alive: $alive"
             }
           }
+
+  linux:
+    if: inputs.os == 'linux'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Install XFCE, TigerVNC, noVNC, cloudflared
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            xfce4 xfce4-terminal dbus-x11 xauth x11-xserver-utils adwaita-icon-theme fonts-dejavu-core \
+            tigervnc-standalone-server tigervnc-common novnc websockify
+          echo "--- /dev/kvm (needed for fast nested VMs) ---"
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          curl -fsSL -o cloudflared "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
+          chmod +x cloudflared
+
+      # Start everything and keep the session alive in this one step.
+      - name: Serve desktop (stays running)
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          RES: ${{ inputs.resolution }}
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          [ ${#VNC_PASSWORD} -ge 6 ] || { echo "Set repo secret VNC_PASSWORD (6-8 chars)"; exit 1; }
+          mkdir -p ~/.vnc
+          printf '%s' "$VNC_PASSWORD" | vncpasswd -f > ~/.vnc/passwd
+          chmod 600 ~/.vnc/passwd
+          cat > ~/.vnc/xstartup <<'XS'
+          #!/bin/sh
+          unset SESSION_MANAGER
+          unset DBUS_SESSION_BUS_ADDRESS
+          exec dbus-launch --exit-with-session startxfce4
+          XS
+          chmod +x ~/.vnc/xstartup
+
+          vncserver :1 -geometry "$RES" -depth 24 -localhost yes -SecurityTypes VncAuth
+          sleep 3
+          nohup websockify --web /usr/share/novnc 6080 127.0.0.1:5901 > ws.log 2>&1 &
+          sleep 3
+          curl -fsS -o /dev/null -w "local fetch: %{http_code}\n" http://127.0.0.1:6080/vnc.html || { cat ws.log; exit 1; }
+
+          nohup ./cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate --protocol http2 > cf.log 2>&1 &
+          url=""
+          for i in $(seq 1 30); do
+            url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true)
+            [ -n "$url" ] && break
+            sleep 2
+          done
+          [ -n "$url" ] || { cat cf.log; exit 1; }
+          echo "=============================================="
+          echo "OPEN: $url/vnc.html?autoconnect=true&resize=scale&quality=6&compression=2"
+          echo "=============================================="
+
+          case "$MINUTES" in ''|*[!0-9]*) echo "minutes must be a number"; exit 1;; esac
+          min=$(( MINUTES > 120 ? 120 : MINUTES ))
+          echo "Session ends in $min min (or cancel the run to stop early)."
+          for i in $(seq $min -1 1); do
+            sleep 60
+            if [ $((i % 5)) -eq 0 ]; then echo "$i min left"; fi
+          done
+
+  macos:
+    if: inputs.os == 'macos'
+    runs-on: ${{ inputs.mac_runner }}
+    timeout-minutes: 150
+    steps:
+      - name: Create VNC user and enable Screen Sharing
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          [ ${#VNC_PASSWORD} -ge 6 ] || { echo "Set repo secret VNC_PASSWORD (6+ chars)"; exit 1; }
+          sw_vers
+          echo "console user: $(stat -f%Su /dev/console)"
+          # the runner account's password is unknown, so make our own admin user
+          if ! id vncuser >/dev/null 2>&1; then
+            sudo sysadminctl -addUser vncuser -fullName "VNC User" -password "$VNC_PASSWORD" -admin || true
+          fi
+          id vncuser || { echo "could not create vncuser"; exit 1; }
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate -configure -access -on -allowAccessFor -allUsers -privs -all \
+            -clientopts -setvnclegacy -vnclegacy yes \
+            -clientopts -setvncpw -vncpw "$VNC_PASSWORD" \
+            -clientopts -setmenuextra -menuextra yes \
+            -restart -agent
+          sleep 5
+          if nc -z 127.0.0.1 5900; then echo "VNC port 5900 is open"; else echo "VNC port 5900 is NOT open"; fi
+          sudo launchctl list | grep -i -E "screensharing|ard" || true
+          system_profiler SPDisplaysDataType | grep -i -E "resolution|display type" || true
+
+      - name: Try to set resolution (best effort)
+        env:
+          RES: ${{ inputs.resolution }}
+        run: |
+          brew tap jakehilborn/jakehilborn >/dev/null 2>&1 && brew install displayplacer >/dev/null 2>&1 || { echo "displayplacer not installed"; exit 0; }
+          displayplacer list || true
+          id=$(displayplacer list | awk '/Persistent screen id:/ {print $4; exit}')
+          if [ -n "$id" ]; then
+            displayplacer "id:$id res:$RES hz:60 color_depth:8 scaling:off" || echo "resolution $RES not supported on this virtual display"
+          fi
+          system_profiler SPDisplaysDataType | grep -i resolution || true
+
+      - name: Install noVNC, websockify, cloudflared
+        run: |
+          python3 -m venv venv
+          ./venv/bin/pip install --quiet websockify
+          curl -fsSL -o novnc.zip https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.zip
+          unzip -q novnc.zip
+          arch=$(uname -m); if [ "$arch" = "arm64" ]; then ca=arm64; else ca=amd64; fi
+          if curl -fsSL -o cf.tgz "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-darwin-${ca}.tgz"; then
+            tar xzf cf.tgz && chmod +x cloudflared
+          else
+            echo "pinned cloudflared asset not found; falling back to brew"
+            brew install cloudflared
+          fi
+
+      # Background processes die when their step ends, so start and keep alive here.
+      - name: Serve desktop (stays running)
+        env:
+          MINUTES: ${{ inputs.minutes }}
+          OPEN_SIM: ${{ inputs.open_simulator }}
+        run: |
+          nohup caffeinate -dimsu > /dev/null 2>&1 &
+
+          if [ "$OPEN_SIM" = "true" ]; then
+            udid=$(xcrun simctl list devices available -j | python3 -c 'import sys,json; d=json.load(sys.stdin)["devices"]; print(next((x["udid"] for k in sorted(d, reverse=True) if "iOS" in k for x in d[k] if "iPhone" in x["name"]), ""))')
+            echo "simulator udid: ${udid:-none}"
+            if [ -n "$udid" ]; then
+              xcrun simctl boot "$udid" || true
+              open -a Simulator --args -CurrentDeviceUDID "$udid" || true
+            fi
+          fi
+
+          nohup ./venv/bin/websockify --web noVNC-1.5.0 6080 127.0.0.1:5900 > ws.log 2>&1 &
+          sleep 3
+          curl -fsS -o /dev/null -w "local fetch: %{http_code}\n" http://127.0.0.1:6080/vnc.html || { cat ws.log; exit 1; }
+
+          cf=./cloudflared; [ -x "$cf" ] || cf=$(command -v cloudflared)
+          nohup "$cf" tunnel --url http://127.0.0.1:6080 --no-autoupdate --protocol http2 > cf.log 2>&1 &
+          url=""
+          for i in $(seq 1 30); do
+            url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true)
+            [ -n "$url" ] && break
+            sleep 2
+          done
+          [ -n "$url" ] || { cat cf.log; exit 1; }
+          echo "=============================================="
+          echo "OPEN : $url/vnc.html?autoconnect=true&resize=scale&quality=6&compression=2"
+          echo "LOGIN: username = vncuser, password = your VNC_PASSWORD secret"
+          echo "       (if only a password box appears, use the first 8 chars)"
+          echo "=============================================="
+
+          case "$MINUTES" in ''|*[!0-9]*) echo "minutes must be a number"; exit 1;; esac
+          min=$(( MINUTES > 120 ? 120 : MINUTES ))
+          echo "Session ends in $min min (or cancel the run to stop early)."
+          for i in $(seq $min -1 1); do
+            sleep 60
+            if [ $((i % 5)) -eq 0 ]; then echo "$i min left"; fi
+          done
