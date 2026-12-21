@@ -28,23 +28,31 @@ jobs:
           if ((Get-Service tvnserver).Status -ne 'Running') { Start-Service tvnserver }
           Test-NetConnection 127.0.0.1 -Port 5900 | Select-Object TcpTestSucceeded
 
-      - name: Install noVNC + websockify
+      - name: Download noVNC, websockify, cloudflared
         shell: pwsh
         run: |
-          $env:RUNNER_TRACKING_ID = ""   # keep background processes alive after this step
           python -m pip install --quiet websockify
           Invoke-WebRequest https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.zip -OutFile novnc.zip
           Expand-Archive novnc.zip -DestinationPath . -Force
-          Start-Process python -ArgumentList "-m","websockify","--web","$PWD\noVNC-1.5.0","127.0.0.1:6080","127.0.0.1:5900" `
-            -RedirectStandardOutput ws.out.log -RedirectStandardError ws.err.log -WindowStyle Hidden
-          Start-Sleep -Seconds 3
-          Test-NetConnection 127.0.0.1 -Port 6080 | Select-Object TcpTestSucceeded
+          Invoke-WebRequest https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe -OutFile cloudflared.exe
 
-      - name: Open tunnel
+      # Background processes are killed when the step that started them ends,
+      # so start them AND keep the session alive in this same step.
+      - name: Serve noVNC (stays running)
         shell: pwsh
         run: |
-          $env:RUNNER_TRACKING_ID = ""   # keep background processes alive after this step
-          Invoke-WebRequest https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe -OutFile cloudflared.exe
+          Start-Process python -ArgumentList "-m","websockify","--web","$PWD\noVNC-1.5.0","127.0.0.1:6080","127.0.0.1:5900" `
+            -RedirectStandardOutput ws.out.log -RedirectStandardError ws.err.log -WindowStyle Hidden
+          Start-Sleep -Seconds 4
+          try {
+            $r = Invoke-WebRequest http://127.0.0.1:6080/vnc.html -UseBasicParsing
+            "local fetch: status=$($r.StatusCode) bytes=$($r.Content.Length)"
+          } catch {
+            "local fetch FAILED: $($_.Exception.Message)"
+            Get-Content ws.err.log
+            throw "websockify not serving"
+          }
+
           Start-Process .\cloudflared.exe -ArgumentList "tunnel","--url","http://127.0.0.1:6080","--no-autoupdate","--protocol","http2" `
             -RedirectStandardError cf.err.log -RedirectStandardOutput cf.out.log -WindowStyle Hidden
           $url = $null
@@ -58,32 +66,12 @@ jobs:
           "OPEN: $url/vnc.html?autoconnect=true"
           "=============================================="
 
-      - name: Diagnose
-        shell: pwsh
-        run: |
-          Start-Sleep -Seconds 20
-          "--- cloudflared (last 30) ---"
-          Get-Content cf.err.log -Tail 30
-          "--- websockify err ---"
-          Get-Content ws.err.log -ErrorAction SilentlyContinue
-          "--- websockify out ---"
-          Get-Content ws.out.log -ErrorAction SilentlyContinue
-          "--- processes ---"
-          Get-Process python, cloudflared, tvnserver -ErrorAction SilentlyContinue | Format-Table Id, ProcessName
-          "--- listeners ---"
-          netstat -ano | findstr ":6080 :5900"
-          "--- local fetch ---"
-          try {
-            $r = Invoke-WebRequest http://127.0.0.1:6080/vnc.html -UseBasicParsing
-            "status=$($r.StatusCode) bytes=$($r.Content.Length)"
-          } catch { $_.Exception.Message }
-
-      - name: Keep session alive
-        shell: pwsh
-        run: |
           $min = [math]::Min([int]'${{ inputs.minutes }}', 120)
           "Session ends in $min min (or cancel the run to stop early)."
           for ($i = $min; $i -gt 0; $i--) {
             Start-Sleep -Seconds 60
-            if ($i % 5 -eq 0) { "$i min left" }
+            if ($i % 5 -eq 0) {
+              $alive = (Get-Process python, cloudflared -ErrorAction SilentlyContinue | ForEach-Object ProcessName) -join ','
+              "$i min left; alive: $alive"
+            }
           }
